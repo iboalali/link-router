@@ -98,6 +98,14 @@
     return false;
   }
 
+  // A bypass marker means "open in a browser, not in an app", so rules that pick a browser
+  // profile still apply to bypassed URLs.
+  function isBrowserTarget(target) {
+    return ["chrome:", "chrome-incognito:", "firefox:"].some((prefix) =>
+      (target || "").startsWith(prefix)
+    );
+  }
+
   function shouldInterceptUrl(rawUrl, state) {
     if (!state || state.paused || !Array.isArray(state.rules) || state.rules.length === 0) {
       return false;
@@ -121,9 +129,7 @@
       }
     }
 
-    if (hasBypassParam(parsed, state.bypass_query_params)) {
-      return false;
-    }
+    const bypassed = hasBypassParam(parsed, state.bypass_query_params);
 
     const host = parsed.hostname.toLowerCase();
     const pathname = parsed.pathname;
@@ -132,6 +138,7 @@
     let bestScore = null;
     for (let i = 0; i < state.rules.length; i++) {
       const rule = state.rules[i];
+      if (bypassed && !(rule.action === "always" && isBrowserTarget(rule.target))) continue;
       if (!hostMatches(rule.host, host)) continue;
       if (!pathMatches(rule, pathname)) continue;
       const score = [hostSpecificity(rule.host), pathSpecificity(rule), -i];
@@ -161,6 +168,7 @@
     pathMatches,
     unwrapKnownRedirect,
     hasBypassParam,
+    isBrowserTarget,
     shouldInterceptUrl,
   };
 })(typeof self !== "undefined" ? self : globalThis);

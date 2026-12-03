@@ -53,7 +53,7 @@ action = "always"
 target = "chrome:Profile 1"
 ```
 
-- `link_router=browser` in a URL query string always bypasses routing and opens the link in the browser. Add custom query parameters or `key=value` pairs to `bypass_query_params` for apps that append their own bypass markers.
+- `link_router=browser` in a URL query string keeps the link out of apps and opens it in a browser. Rules whose target is a browser profile (`chrome:`, `chrome-incognito:`, `firefox:`) still apply, so a bypassed link can land in the right profile. Without such a rule, the link opens in the fallback browser, or stays in the current Chrome profile when the extension sees it. Add custom query parameters or `key=value` pairs to `bypass_query_params` for apps that append their own bypass markers.
 - Set `detect_self_loop = true` to detect when a target app invokes Link Router itself and fall back to the browser instead of looping.
 
 4. Register as the desktop `http`/`https` handler:
