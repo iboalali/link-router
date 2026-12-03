@@ -99,12 +99,7 @@ impl Default for Config {
 }
 
 impl Config {
-    pub fn upsert_always_rule(
-        &mut self,
-        host: &str,
-        path_prefix: Option<&str>,
-        target_id: &str,
-    ) {
+    pub fn upsert_always_rule(&mut self, host: &str, path_prefix: Option<&str>, target_id: &str) {
         let host_norm = host.trim().to_ascii_lowercase();
         let prefix_norm = path_prefix
             .map(|p| p.trim().to_string())
@@ -157,6 +152,33 @@ impl Config {
 
     pub fn is_handler_enabled(&self, handler_id: &str) -> bool {
         self.enabled_handlers.iter().any(|h| h == handler_id)
+    }
+
+    /// Adds the rules, custom targets, enabled handlers and bypass parameters of `other`.
+    /// A rule or target with an ID that already exists is replaced in place, so importing
+    /// the same file twice does not duplicate anything. General settings such as the
+    /// fallback target stay as they are.
+    pub fn merge_from(&mut self, other: Config) {
+        for rule in other.rules {
+            match self.rules.iter_mut().find(|r| r.id == rule.id) {
+                Some(existing) => *existing = rule,
+                None => self.rules.push(rule),
+            }
+        }
+        for target in other.targets {
+            match self.targets.iter_mut().find(|t| t.id == target.id) {
+                Some(existing) => *existing = target,
+                None => self.targets.push(target),
+            }
+        }
+        for handler in other.enabled_handlers {
+            self.set_handler_enabled(&handler, true);
+        }
+        for param in other.bypass_query_params {
+            if !self.bypass_query_params.contains(&param) {
+                self.bypass_query_params.push(param);
+            }
+        }
     }
 }
 
@@ -283,6 +305,40 @@ mod tests {
         cfg.upsert_always_rule("JIRA.EXAMPLE.COM", None, "chrome:Profile 2");
         assert_eq!(cfg.rules.len(), 1);
         assert_eq!(cfg.rules[0].target.as_deref(), Some("chrome:Profile 2"));
+    }
+
+    #[test]
+    fn merge_replaces_same_ids_and_keeps_general_settings() {
+        let mut cfg = Config::default();
+        cfg.fallback_target = "chrome:Default".to_string();
+        cfg.upsert_always_rule("jira.example.com", None, "chrome:Profile 1");
+        cfg.bypass_query_params.push("a=1".to_string());
+
+        let mut imported = Config::default();
+        imported.fallback_target = "firefox:default".to_string();
+        imported.upsert_always_rule("jira.example.com", None, "chrome:Profile 2");
+        imported.upsert_always_rule("gitlab.example.com", None, "chrome:Profile 2");
+        imported.targets.push(CustomTarget {
+            id: "tool".to_string(),
+            name: "Tool".to_string(),
+            command: "/usr/bin/tool".to_string(),
+            args: vec!["%u".to_string()],
+        });
+        imported.bypass_query_params.push("a=1".to_string());
+        imported.bypass_query_params.push("b=2".to_string());
+        imported.set_handler_enabled("docs", true);
+
+        cfg.merge_from(imported.clone());
+        cfg.merge_from(imported);
+
+        assert_eq!(cfg.fallback_target, "chrome:Default");
+        assert_eq!(cfg.rules.len(), 2);
+        assert_eq!(cfg.rules[0].id, "jira-example-com");
+        assert_eq!(cfg.rules[0].target.as_deref(), Some("chrome:Profile 2"));
+        assert_eq!(cfg.rules[1].id, "gitlab-example-com");
+        assert_eq!(cfg.targets.len(), 1);
+        assert_eq!(cfg.bypass_query_params, vec!["a=1", "b=2"]);
+        assert_eq!(cfg.enabled_handlers, vec!["docs"]);
     }
 
     #[test]
