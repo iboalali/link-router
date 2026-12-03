@@ -19,6 +19,10 @@ const DEFAULT_STATE = {
 const recentNewTabs = new Map();
 // Tabs where a redirected navigation was still pending when tabs.update failed (e.g. file:// without file access).
 const pendingGoBackTabs = new Map();
+// A routed navigation can keep running until the tab is sent back, and its server redirects
+// would otherwise open the link a second time.
+const recentlyRoutedTabs = new Map();
+const ROUTED_TAB_QUIET_MS = 3000;
 
 function isBlankOrNewTab(url) {
   return (
@@ -165,6 +169,7 @@ chrome.tabs.onCreated.addListener((tab) => {
 chrome.tabs.onRemoved.addListener((tabId) => {
   recentNewTabs.delete(tabId);
   pendingGoBackTabs.delete(tabId);
+  recentlyRoutedTabs.delete(tabId);
 });
 
 chrome.webNavigation.onCommitted.addListener((details) => {
@@ -182,78 +187,99 @@ chrome.webNavigation.onErrorOccurred.addListener((details) => {
   pendingGoBackTabs.delete(details.tabId);
 });
 
-chrome.webNavigation.onBeforeNavigate.addListener(async (details) => {
-  if (details.frameId !== 0) return;
+async function routeTabNavigation(tabId, url) {
+  const routedUntil = recentlyRoutedTabs.get(tabId);
+  if (routedUntil && Date.now() < routedUntil) return;
+
   const state = await getState();
-  if (!self.LinkRouterMatcher.shouldInterceptUrl(details.url, state)) {
+  if (!self.LinkRouterMatcher.shouldInterceptUrl(url, state)) {
     return;
   }
 
   let previousUrl = null;
   try {
-    const tabBefore = await chrome.tabs.get(details.tabId);
-    if (tabBefore && tabBefore.url && tabBefore.url !== details.url) {
+    const tabBefore = await chrome.tabs.get(tabId);
+    if (tabBefore && tabBefore.url && tabBefore.url !== url) {
       previousUrl = tabBefore.url;
     }
   } catch {
     // Tab may have closed already.
   }
 
-  const resp = await routeUrl(details.url, false);
-  if (resp && resp.ok && resp.action === "redirected") {
-    const hasPreviousPage = Boolean(previousUrl) && !isBlankOrNewTab(previousUrl);
-    const createdAt = recentNewTabs.get(details.tabId);
-    if (!hasPreviousPage && createdAt && Date.now() - createdAt < 5000) {
-      recentNewTabs.delete(details.tabId);
-      chrome.tabs.remove(details.tabId).catch(() => {});
+  recentlyRoutedTabs.set(tabId, Date.now() + ROUTED_TAB_QUIET_MS);
+  const resp = await routeUrl(url, false);
+  if (!resp || !resp.ok || resp.action !== "redirected") {
+    recentlyRoutedTabs.delete(tabId);
+    return;
+  }
+
+  const hasPreviousPage = Boolean(previousUrl) && !isBlankOrNewTab(previousUrl);
+  const createdAt = recentNewTabs.get(tabId);
+  if (!hasPreviousPage && createdAt && Date.now() - createdAt < 5000) {
+    recentNewTabs.delete(tabId);
+    chrome.tabs.remove(tabId).catch(() => {});
+    return;
+  }
+
+  if (hasPreviousPage) {
+    let tabAfter = null;
+    try {
+      tabAfter = await chrome.tabs.get(tabId);
+    } catch {
       return;
     }
 
-    if (hasPreviousPage) {
-      let tabAfter = null;
+    if (tabAfter.url === previousUrl) {
       try {
-        tabAfter = await chrome.tabs.get(details.tabId);
+        await chrome.tabs.update(tabId, { url: previousUrl });
+        return;
       } catch {
+        try {
+          const tabNow = await chrome.tabs.get(tabId);
+          if (tabNow.url !== previousUrl) {
+            chrome.tabs.goBack(tabId).catch(() => {});
+          } else {
+            pendingGoBackTabs.set(tabId, {
+              previousUrl,
+              expiresAt: Date.now() + 15000,
+            });
+          }
+        } catch {
+          // Tab closed.
+        }
         return;
       }
-
-      if (tabAfter.url === previousUrl) {
-        try {
-          await chrome.tabs.update(details.tabId, { url: previousUrl });
-          return;
-        } catch {
-          try {
-            const tabNow = await chrome.tabs.get(details.tabId);
-            if (tabNow.url !== previousUrl) {
-              chrome.tabs.goBack(details.tabId).catch(() => {});
-            } else {
-              pendingGoBackTabs.set(details.tabId, {
-                previousUrl,
-                expiresAt: Date.now() + 15000,
-              });
-            }
-          } catch {
-            // Tab closed.
-          }
-          return;
-        }
-      }
-
-      chrome.tabs.goBack(details.tabId).catch(() => {
-        chrome.tabs.update(details.tabId, { url: previousUrl }).catch(() => {});
-      });
-      return;
     }
 
-    if (previousUrl && isBlankOrNewTab(previousUrl)) {
-      chrome.tabs.remove(details.tabId).catch(() => {});
-    } else {
-      chrome.tabs.goBack(details.tabId).catch(() => {
-        chrome.tabs.remove(details.tabId).catch(() => {});
-      });
-    }
+    chrome.tabs.goBack(tabId).catch(() => {
+      chrome.tabs.update(tabId, { url: previousUrl }).catch(() => {});
+    });
+    return;
   }
+
+  if (previousUrl && isBlankOrNewTab(previousUrl)) {
+    chrome.tabs.remove(tabId).catch(() => {});
+  } else {
+    chrome.tabs.goBack(tabId).catch(() => {
+      chrome.tabs.remove(tabId).catch(() => {});
+    });
+  }
+}
+
+chrome.webNavigation.onBeforeNavigate.addListener((details) => {
+  if (details.frameId !== 0) return;
+  routeTabNavigation(details.tabId, details.url);
 });
+
+// Server-side redirects (HTTP 3xx) stay inside one navigation, so onBeforeNavigate only ever
+// sees the first URL of the chain.
+chrome.webRequest.onBeforeRedirect.addListener(
+  (details) => {
+    if (details.tabId < 0 || !details.redirectUrl) return;
+    routeTabNavigation(details.tabId, details.redirectUrl);
+  },
+  { urls: ["http://*/*", "https://*/*"], types: ["main_frame"] }
+);
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (!msg || typeof msg !== "object") return;
