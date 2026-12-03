@@ -18,7 +18,7 @@ One Rust binary (`link-router`) provides five entry points sharing one engine an
 2. `link-router native-host`: Chrome Native Messaging host speaking 4-byte length-prefixed JSON over stdin/stdout.
 3. `link-router manager` (default with no args): GTK4/libadwaita settings and rule manager.
 4. `link-router test [--source <target>] [--ask] <url>`: Dry-run trace of URL unwrapping, rule matching, and target selection.
-5. `link-router install` / `uninstall` / `status`: Installs `link-router.desktop`, optional `xdg-mime` default registration, and Chrome's Native Messaging host manifest.
+5. `link-router install` / `uninstall` / `status`: Installs `link-router.desktop` (the hidden `http`/`https` handler), optional `xdg-mime` default registration, and Chrome's Native Messaging host manifest. It also installs `com.iboalali.LinkRouter.Manager.desktop` (the app grid launcher) and a hidden `com.iboalali.LinkRouter.Chooser.desktop`, named after the GTK application IDs so GNOME shows the Link Router icon for both windows.
 
 ## Resolution Order
 

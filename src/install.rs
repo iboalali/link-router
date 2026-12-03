@@ -6,6 +6,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const DESKTOP_FILE_NAME: &str = "link-router.desktop";
+/// GNOME matches a window to its dock icon by the desktop file named after the window's
+/// application ID, so each GTK application ID needs a desktop file of its own.
+pub const MANAGER_DESKTOP_FILE_NAME: &str = "com.iboalali.LinkRouter.Manager.desktop";
+pub const CHOOSER_DESKTOP_FILE_NAME: &str = "com.iboalali.LinkRouter.Chooser.desktop";
 pub const ICON_NAME: &str = "link-router";
 pub const NATIVE_HOST_NAME: &str = "com.iboalali.link_router";
 const ICON_SVG: &str = include_str!("../assets/link-router.svg");
@@ -29,7 +33,17 @@ pub struct InstallStatus {
 }
 
 pub fn desktop_file_path() -> PathBuf {
-    data_home().join("applications").join(DESKTOP_FILE_NAME)
+    desktop_entry_path(DESKTOP_FILE_NAME)
+}
+
+fn desktop_entry_path(file_name: &str) -> PathBuf {
+    data_home().join("applications").join(file_name)
+}
+
+fn write_desktop_entry(file_name: &str, content: &str) -> Result<PathBuf, String> {
+    let path = desktop_entry_path(file_name);
+    fs::write(&path, content).map_err(|e| format!("failed to write {}: {}", path.display(), e))?;
+    Ok(path)
 }
 
 pub fn icon_file_path() -> PathBuf {
@@ -78,7 +92,11 @@ pub fn install(opts: &InstallOptions) -> Result<Vec<String>, String> {
                 .map_err(|e| format!("failed to locate current binary: {}", e))?;
             let installed = installed_binary_path();
             if copy_binary(&current, &installed)? {
-                actions.push(format!("Copied {} to {}", current.display(), installed.display()));
+                actions.push(format!(
+                    "Copied {} to {}",
+                    current.display(),
+                    installed.display()
+                ));
             }
             installed
         }
@@ -109,7 +127,7 @@ pub fn install(opts: &InstallOptions) -> Result<Vec<String>, String> {
     } else {
         bin_str.to_string()
     };
-    let desktop_content = format!(
+    let handler_entry = format!(
         "[Desktop Entry]\n\
          Version=1.0\n\
          Type=Application\n\
@@ -118,17 +136,50 @@ pub fn install(opts: &InstallOptions) -> Result<Vec<String>, String> {
          Exec={} open %u\n\
          Icon={}\n\
          Terminal=false\n\
+         NoDisplay=true\n\
          Categories=Network;WebBrowser;\n\
          MimeType=x-scheme-handler/http;x-scheme-handler/https;\n\
          StartupNotify=true\n",
         exec_bin, ICON_NAME
     );
-    fs::write(&desktop_path, desktop_content)
-        .map_err(|e| format!("failed to write {}: {}", desktop_path.display(), e))?;
-    actions.push(format!("Wrote {}", desktop_path.display()));
+    let manager_entry = format!(
+        "[Desktop Entry]\n\
+         Version=1.0\n\
+         Type=Application\n\
+         Name=Link Router\n\
+         Comment=Manage link routing rules and browser profiles\n\
+         Exec={} manager\n\
+         Icon={}\n\
+         Terminal=false\n\
+         Categories=Settings;\n\
+         StartupNotify=true\n",
+        exec_bin, ICON_NAME
+    );
+    let chooser_entry = format!(
+        "[Desktop Entry]\n\
+         Version=1.0\n\
+         Type=Application\n\
+         Name=Link Router\n\
+         Comment=Choose where to open a link\n\
+         Exec={} open --ask %u\n\
+         Icon={}\n\
+         Terminal=false\n\
+         NoDisplay=true\n",
+        exec_bin, ICON_NAME
+    );
+    for (file_name, content) in [
+        (DESKTOP_FILE_NAME, &handler_entry),
+        (MANAGER_DESKTOP_FILE_NAME, &manager_entry),
+        (CHOOSER_DESKTOP_FILE_NAME, &chooser_entry),
+    ] {
+        let path = write_desktop_entry(file_name, content)?;
+        actions.push(format!("Wrote {}", path.display()));
+    }
 
     if let Some(apps_dir) = desktop_path.parent() {
-        let _ = Command::new("update-desktop-database").arg(apps_dir).status();
+        let _ = Command::new("update-desktop-database")
+            .arg(apps_dir)
+            .status();
     }
 
     if opts.register_default {
@@ -189,16 +240,28 @@ fn copy_binary(from: &Path, to: &Path) -> Result<bool, String> {
         .ok_or_else(|| format!("{} has no parent directory", to.display()))?;
     fs::create_dir_all(dir).map_err(|e| format!("failed to create {}: {}", dir.display(), e))?;
     let tmp = dir.join(".link-router.tmp");
-    fs::copy(from, &tmp)
-        .map_err(|e| format!("failed to copy {} to {}: {}", from.display(), tmp.display(), e))?;
+    fs::copy(from, &tmp).map_err(|e| {
+        format!(
+            "failed to copy {} to {}: {}",
+            from.display(),
+            tmp.display(),
+            e
+        )
+    })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))
             .map_err(|e| format!("failed to chmod {}: {}", tmp.display(), e))?;
     }
-    fs::rename(&tmp, to)
-        .map_err(|e| format!("failed to move {} to {}: {}", tmp.display(), to.display(), e))?;
+    fs::rename(&tmp, to).map_err(|e| {
+        format!(
+            "failed to move {} to {}: {}",
+            tmp.display(),
+            to.display(),
+            e
+        )
+    })?;
     Ok(true)
 }
 
@@ -217,10 +280,12 @@ fn existing_allowed_origins(host_path: &Path) -> Vec<String> {
 
 fn write_native_host_wrapper(bin: &Path) -> Result<PathBuf, String> {
     let dir = crate::config::config_dir();
-    fs::create_dir_all(&dir)
-        .map_err(|e| format!("failed to create {}: {}", dir.display(), e))?;
+    fs::create_dir_all(&dir).map_err(|e| format!("failed to create {}: {}", dir.display(), e))?;
     let wrapper = dir.join("native-host.sh");
-    let script = format!("#!/bin/sh\nexec \"{}\" native-host\n", bin.to_string_lossy());
+    let script = format!(
+        "#!/bin/sh\nexec \"{}\" native-host\n",
+        bin.to_string_lossy()
+    );
     fs::write(&wrapper, script)
         .map_err(|e| format!("failed to write {}: {}", wrapper.display(), e))?;
     #[cfg(unix)]
@@ -254,13 +319,25 @@ pub fn uninstall() -> Result<Vec<String>, String> {
         }
     }
 
-    let desktop_path = desktop_file_path();
-    if desktop_path.exists() {
-        fs::remove_file(&desktop_path)
-            .map_err(|e| format!("failed to remove {}: {}", desktop_path.display(), e))?;
-        actions.push(format!("Removed {}", desktop_path.display()));
-        if let Some(apps_dir) = desktop_path.parent() {
-            let _ = Command::new("update-desktop-database").arg(apps_dir).status();
+    let mut removed_desktop_entry = false;
+    for file_name in [
+        DESKTOP_FILE_NAME,
+        MANAGER_DESKTOP_FILE_NAME,
+        CHOOSER_DESKTOP_FILE_NAME,
+    ] {
+        let path = desktop_entry_path(file_name);
+        if path.exists() {
+            fs::remove_file(&path)
+                .map_err(|e| format!("failed to remove {}: {}", path.display(), e))?;
+            actions.push(format!("Removed {}", path.display()));
+            removed_desktop_entry = true;
+        }
+    }
+    if removed_desktop_entry {
+        if let Some(apps_dir) = desktop_file_path().parent() {
+            let _ = Command::new("update-desktop-database")
+                .arg(apps_dir)
+                .status();
         }
     }
 
@@ -324,7 +401,10 @@ fn run_xdg_mime_default(desktop_id: &str) -> Result<(), String> {
             .status()
             .map_err(|e| format!("failed to execute xdg-mime: {}", e))?;
         if !status.success() {
-            return Err(format!("xdg-mime exited with status {} for {}", status, mime));
+            return Err(format!(
+                "xdg-mime exited with status {} for {}",
+                status, mime
+            ));
         }
     }
     Ok(())
